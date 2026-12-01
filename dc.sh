@@ -62,6 +62,14 @@ fi
     exit 1
 }
 
+# The container is expected to run with the WireGuard tunnel. Refuse to create
+# it in a degraded direct-mode state when the host cannot provide WireGuard.
+if [ ! -d /sys/module/wireguard ] && ! grep -q '^wireguard ' /proc/modules 2>/dev/null; then
+    echo '[!] The WireGuard kernel module is not loaded on the host.'
+    echo "[!] Load it with 'sudo modprobe wireguard', then rerun this script."
+    exit 1
+fi
+
 normalize_dns_servers() {
     _nds_in=$(printf '%s' "$1" | tr -d '[:space:]')
     _nds_out=
@@ -175,6 +183,8 @@ if ! runtime image inspect "$CONTAINER_IMAGE" >/dev/null 2>&1; then
     echo "[!] Container image $CONTAINER_IMAGE not found; re-run dc.sh."
     exit 1
 fi
+CONTAINER_IMAGE_TAG="localhost/$CONTAINER:container-v1"
+runtime tag "$CONTAINER_IMAGE" "$CONTAINER_IMAGE_TAG"
 if runtime container inspect "$CONTAINER" >/dev/null 2>&1; then
     echo "[!] Container '$CONTAINER' already exists."
     exit 1
@@ -198,21 +208,34 @@ set -- run -d --name "$CONTAINER" --hostname "$HOSTNAME" \
     --label="dc.host-lan-ip=$HOST_LAN_IP" \
     --label="dc.wg-secret=$WG_SECRET" \
     --label="dc.vpn-image=$VPN_IMAGE" \
-    -e IS_SANDBOX=1 -e CLAUDE_CONFIG_DIR=/root/.claude -e CODEX_HOME=/root/.codex \
-    -e XDG_CONFIG_HOME=/root/.config \
+    -e IS_SANDBOX=1 -e CLAUDE_CONFIG_DIR=/workspace/.config/claude -e CODEX_HOME=/workspace/.config/codex \
+    -e XDG_CONFIG_HOME=/workspace/.config \
+    -e XDG_DATA_HOME=/workspace/.local/share -e XDG_STATE_HOME=/workspace/.local/state \
     -e "DC_BROWSER_PORT=$BROWSER_PORT" -e "DC_HOST_LAN_IP=$HOST_LAN_IP" \
     -e "DC_DNS_SERVER=$DNS_SERVER" -e "DC_DNS_SERVERS=$DNS_SERVERS" \
     -p "0.0.0.0:$BROWSER_PORT:$BROWSER_PORT/tcp"
 if [ -n "$PORT_RANGE" ]; then set -- "$@" -p "$PORT_RANGE:$PORT_RANGE/tcp"; fi
-set -- "$@" -v "$WORKSPACE:/workspace:z" -v "$CONTROL_DIR/claude.json:/root/.claude.json:rw,z" "$CONTAINER_IMAGE"
+set -- "$@" -v "$WORKSPACE:/workspace:z" \
+    -v "$WORKSPACE/.config:/root/.config:rw,z" \
+    -v "$WORKSPACE/.config/claude:/root/.claude:rw,z" \
+    -v "$WORKSPACE/.config/codex:/root/.codex:rw,z" \
+    -v "$WORKSPACE/.config/ssh:/root/.ssh:rw,z" \
+    -v "$WORKSPACE/.local:/root/.local:rw,z" \
+    -v "$CONTROL_DIR/claude.json:/root/.claude.json:rw,z" "$CONTAINER_IMAGE_TAG"
+CREATE_ERROR=
 for attempt in 1 2 3 4 5; do
-    if runtime "$@" >/dev/null 2>&1; then exit 0; fi
+    if CREATE_ERROR=$(runtime "$@" 2>&1); then exit 0; fi
     if runtime container inspect "$CONTAINER" >/dev/null 2>&1; then
         runtime rm -f "$CONTAINER" >/dev/null 2>&1 || true
     fi
     [ "$attempt" -eq 5 ] || sleep 2
 done
 echo '[!] Failed to create the container.'
+if [ -n "$CREATE_ERROR" ]; then
+    printf '%s\n' "$CREATE_ERROR" >&2
+else
+    echo '[!] Podman did not return an error message.' >&2
+fi
 exit 1
 DC_CREATE
 chmod 700 "$CREATE_PATH" || exit 1
@@ -313,6 +336,8 @@ runtime() { podman --cgroup-manager=cgroupfs "$@"; }
 requested=vpn
 initialize=false
 case "${DC_INITIALIZE:-}" in 1|true|TRUE|yes|YES|Yes) initialize=true ;; esac
+fresh_setup=false
+case "${DC_FRESH_SETUP:-}" in 1|true|TRUE|yes|YES|Yes) fresh_setup=true ;; esac
 status=false
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -352,6 +377,15 @@ if [ "$status" = true ]; then
     printf 'ports: %s\n' "$ports"
     exit 0
 fi
+# VPN mode needs the host WireGuard module. Check before creating or starting
+# the container so a missing module never leaves a direct-mode fallback.
+if [ "$requested" = vpn ] && [ ! -d /sys/module/wireguard ] && \
+        ! grep -q '^wireguard ' /proc/modules 2>/dev/null; then
+    echo '[!] The WireGuard kernel module is not loaded on the host.'
+    echo "[!] Load it with 'sudo modprobe wireguard', then try again."
+    echo '[!] Refusing to start the container without VPN.'
+    exit 1
+fi
 lock_dir=$CONTROL_DIR/lock
 if ! mkdir "$lock_dir" 2>/dev/null; then
     echo "[!] Another operation is in progress. If interrupted, remove: $lock_dir"
@@ -378,11 +412,17 @@ load_container_state() {
     DEV_ID=$5
 }
 start_container() {
+    START_ERROR=
     for attempt in 1 2 3 4 5; do
-        if runtime start "$1" >/dev/null 2>&1; then RUNNING=true; STARTED=true; return 0; fi
+        if START_ERROR=$(runtime start "$1" 2>&1); then RUNNING=true; STARTED=true; return 0; fi
         [ "$attempt" -eq 5 ] || sleep 1
     done
     echo "[!] Failed to start container: $1"
+    if [ -n "$START_ERROR" ]; then
+        printf '%s\n' "$START_ERROR" >&2
+    else
+        echo '[!] Podman did not return an error message.' >&2
+    fi
     return 1
 }
 set_dns() {
@@ -406,6 +446,8 @@ run_helper() {
         echo "[!] VPN helper image $VPN_IMAGE not found; re-run dc.sh."
         return 1
     fi
+    VPN_IMAGE_TAG="localhost/$CONTAINER:vpn-v1"
+    runtime tag "$VPN_IMAGE" "$VPN_IMAGE_TAG" || return 1
     runtime run --rm --name "$CONTAINER-vpn-$$" \
         --network="container:$CONTAINER" --user root --read-only \
         --cap-drop=ALL --cap-add=NET_ADMIN --security-opt=no-new-privileges \
@@ -415,7 +457,7 @@ run_helper() {
         -e "DC_LAN_SUBNETS=$LAN_SUBNETS" \
         -e "DC_WG_CONFIG=/run/dc/wg0" \
         --secret "$WG_SECRET,target=/run/dc/wg0" \
-        "$VPN_IMAGE" "$action"
+        "$VPN_IMAGE_TAG" "$action"
 }
 egress_ready() {
     _attempts=${1:-6}
@@ -473,7 +515,7 @@ compute_mode_changed() {
 probe_container
 compute_mode_changed
 restart_needed=false
-if [ "$mode_changed" = true ] && [ "$WAS_RUNNING" = true ] && [ "$initialize" != true ]; then
+if [ "$mode_changed" = true ] && [ "$WAS_RUNNING" = true ] && [ "$initialize" != true ] && [ "$fresh_setup" != true ]; then
     if [ -t 0 ]; then
         printf '[>] Current mode: %s; requested: %s.\n' "$current_mode" "$requested"
         printf 'Restart container to switch mode? [y/N]: '
@@ -502,11 +544,6 @@ else
 fi
 if [ "$mode_changed" = true ]; then
     if [ "$requested" = vpn ]; then
-        if [ ! -d /sys/module/wireguard ] && ! grep -q '^wireguard ' /proc/modules 2>/dev/null; then
-            echo '[!] The WireGuard kernel module is not loaded on the host.'
-            echo '[!] Load it on the host before using VPN mode.'
-            exit 1
-        fi
         run_helper up || { echo '[!] Failed to enable VPN mode.'; exit 1; }
     else
         run_helper down || { echo '[!] Failed to enable direct mode.'; exit 1; }
@@ -954,6 +991,8 @@ run_supervisor() {
     export HOME=/home/browser
     export XDG_CACHE_HOME=$HOME/.cache
     export XDG_CONFIG_HOME=$HOME/.config
+    export XDG_DATA_HOME=$HOME/.local/share
+    export XDG_STATE_HOME=$HOME/.local/state
     export DISPLAY=:99
     Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp &
     children+=("$!")
@@ -1012,27 +1051,14 @@ else
 fi
 
 mkdir -p /workspace/.config /workspace/.config/claude /workspace/.config/codex \
-    /workspace/.config/opencode /workspace/.config/ssh /workspace/.local /run/dc
+    /workspace/.config/opencode /workspace/.config/ssh /workspace/.local \
+    /workspace/.local/share /workspace/.local/state /run/dc
 chmod 700 /workspace/.config/ssh 2>/dev/null || true
 
-link() {
-    target=$1
-    source=$2
-    if [ -L "$target" ]; then
-        rm -f "$target"
-    elif [ -e "$target" ]; then
-        rm -rf "$target"
-    fi
-    ln -s "$source" "$target"
-}
-
-# Agent state lives under the workspace, except /root/.claude.json which is
-# bind-mounted from the host control directory.
-link /root/.config /workspace/.config
-link /root/.claude /workspace/.config/claude
-link /root/.codex /workspace/.config/codex
-link /root/.ssh /workspace/.config/ssh
-link /root/.local /workspace/.local
+# Agent homes and the other persisted directories are bind-mounted from the
+# workspace at container creation (see create.sh), so nothing under /root is
+# recreated or removed on restart. /root/.claude.json is bind-mounted from the
+# host control directory.
 
 touch /run/dc/entrypoint-ready
 exec /bin/sleep infinity
@@ -1533,7 +1559,7 @@ fi
 
 # --- 10. Start the Container ---
 if [ -t 0 ]; then
-    "$LAUNCHER_PATH"
+    DC_FRESH_SETUP=1 "$LAUNCHER_PATH"
     status=$?
 else
     DC_INITIALIZE=1 "$LAUNCHER_PATH"
